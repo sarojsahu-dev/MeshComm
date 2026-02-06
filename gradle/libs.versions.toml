@@ -14,6 +14,13 @@ material = "1.12.0"
 # Security
 security-crypto = "1.1.0-beta01"
 
+# JSON
+gson = "2.13.1"
+
+# Cryptography
+bouncycastle = "1.70"
+tink-android = "1.10.0"
+
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
@@ -35,9 +42,22 @@ material = { group = "com.google.android.material", name = "material", version.r
 # Security
 androidx-security-crypto = { module = "androidx.security:security-crypto", version.ref = "security-crypto" }
 
+# JSON
+gson = { module = "com.google.code.gson:gson", version.ref = "gson" }
+
+# Cryptography
+bouncycastle-bcprov = { module = "org.bouncycastle:bcprov-jdk15on", version.ref = "bouncycastle" }
+google-tink-android = { module = "com.google.crypto.tink:tink-android", version.ref = "tink-android" }
+
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
 android-library = { id = "com.android.library", version.ref = "agp" }
 kotlin-parcelize = { id = "kotlin-parcelize" }
 kotlin-android   = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+
+[bundles]
+cryptography = [
+    "bouncycastle-bcprov",
+    "google-tink-android"
+]

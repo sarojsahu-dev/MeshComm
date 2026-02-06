@@ -35,8 +35,14 @@ android {
 
 dependencies {
 
+    // JSON
+    implementation(libs.gson)
+
     // Security preferences
     implementation(libs.androidx.security.crypto)
+
+    // Cryptography
+    implementation(libs.bundles.cryptography)
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
