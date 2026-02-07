@@ -1,216 +1,109 @@
 package com.example.messcomm.internal.mesh
 
-import android.util.Log
 import com.example.messcomm.internal.model.RoutedPacket
 import com.example.messcomm.internal.protocol.BitchatPacket
-import com.example.messcomm.internal.util.debug.DebugSettingsManager
-import kotlinx.coroutines.*
-import kotlin.random.Random
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 
-/**
- * Centralized packet relay management
- * 
- * This class handles all relay decisions and logic for bitchat packets.
- * All packets that aren't specifically addressed to us get processed here.
- */
 class PacketRelayManager(private val myPeerID: String) {
-    private val debugManager by lazy { try { DebugSettingsManager.getInstance() } catch (e: Exception) { null } }
     
     companion object {
         private const val TAG = "PacketRelayManager"
+        private const val SEEN_PACKET_WINDOW_MS = 300_000L // 5 minutes
     }
     
-    private fun isRelayEnabled(): Boolean = try {
-        DebugSettingsManager.getInstance().packetRelayEnabled.value
-    } catch (_: Exception) { true }
-
-    // Logging moved to BluetoothPacketBroadcaster per actual transmission target
-    
-    // Delegate for callbacks
+    private val seenPackets = ConcurrentHashMap<String, Long>()
     var delegate: PacketRelayManagerDelegate? = null
-    
-    // Coroutines
     private val relayScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     
-    /**
-     * Main entry point for relay decisions
-     * Only packets that aren't specifically addressed to us should be passed here
-     */
     suspend fun handlePacketRelay(routed: RoutedPacket) {
         val packet = routed.packet
-        val peerID = routed.peerID ?: "unknown"
+        val peerID = routed.peerID ?: return
         
-        Log.d(TAG, "Evaluating relay for packet type ${packet.type} from ${peerID} (TTL: ${packet.ttl})")
+        if (isPacketAddressedToMe(packet)) return
+        if (peerID == myPeerID) return
         
-        // Double-check this packet isn't addressed to us
-        if (isPacketAddressedToMe(packet)) {
-            Log.d(TAG, "Packet addressed to us, skipping relay")
+        val packetHash = calculatePacketHash(packet)
+        val now = System.currentTimeMillis()
+        val lastSeen = seenPackets[packetHash]
+        if (lastSeen != null && (now - lastSeen) < SEEN_PACKET_WINDOW_MS) {
             return
         }
+        seenPackets[packetHash] = now
         
-        // Skip our own packets
-        if (peerID == myPeerID) {
-            Log.d(TAG, "Packet from ourselves, skipping relay")
-            return
-        }
-        
-        // Check TTL and decrement
         if (packet.ttl == 0u.toUByte()) {
-            Log.d(TAG, "TTL expired, not relaying packet")
             return
         }
         
-        // Decrement TTL by 1
         val relayPacket = packet.copy(ttl = (packet.ttl - 1u).toUByte())
-        Log.d(TAG, "Decremented TTL from ${packet.ttl} to ${relayPacket.ttl}")
         
-        // Source-based routing: if route is set and includes us, try targeted next-hop forwarding
-        val route = relayPacket.route
-        if (!route.isNullOrEmpty()) {
-            // Check for duplicate hops to prevent routing loops
-            if (route.map { it.toHexString() }.toSet().size < route.size) {
-                Log.w(TAG, "Packet with duplicate hops dropped")
-                return
-            }
-            val myIdBytes = hexStringToPeerBytes(myPeerID)
-            val index = route.indexOfFirst { it.contentEquals(myIdBytes) }
-            if (index >= 0) {
-                val nextHopIdHex: String? = run {
-                    val nextIndex = index + 1
-                    if (nextIndex < route.size) {
-                        route[nextIndex].toHexString()
-                    } else {
-                        // We are the last intermediate; try final recipient as next hop
-                        relayPacket.recipientID?.toHexString()
-                    }
-                }
-                if (nextHopIdHex != null) {
-                    val success = try { delegate?.sendToPeer(nextHopIdHex, RoutedPacket(relayPacket, peerID, routed.relayAddress)) } catch (_: Exception) { false } ?: false
-                    if (success) {
-                        Log.i(TAG, "📦 Source-route relay: ${peerID.take(8)} -> ${nextHopIdHex.take(8)} (type ${'$'}{packet.type}, TTL ${'$'}{relayPacket.ttl})")
-                        return
-                    } else {
-                        Log.w(TAG, "Source-route next hop ${nextHopIdHex.take(8)} not directly connected; falling back to broadcast")
-                    }
-                }
-            }
-        }
-
-        // Apply relay logic based on packet type and debug switch
-        val shouldRelay = isRelayEnabled() && shouldRelayPacket(relayPacket, peerID)
-        if (shouldRelay) {
-            relayPacket(RoutedPacket(relayPacket, peerID, routed.relayAddress))
-        } else {
-            Log.d(TAG, "Relay decision: NOT relaying packet type ${packet.type}")
-        }
+        delegate?.broadcastPacket(RoutedPacket(relayPacket, peerID, routed.relayAddress))
+        
+        cleanupSeenPackets()
     }
     
-    /**
-     * Check if a packet is specifically addressed to us
-     */
-    internal fun isPacketAddressedToMe(packet: BitchatPacket): Boolean {
-        val recipientID = packet.recipientID
+    fun isPacketAddressedToMe(packet: BitchatPacket): Boolean {
+        val recipientID = packet.recipientID ?: return false
         
-        // No recipient means broadcast (not addressed to us specifically)
-        if (recipientID == null) {
-            return false
-        }
-        
-        // Check if it's a broadcast recipient
         val broadcastRecipient = delegate?.getBroadcastRecipient()
         if (broadcastRecipient != null && recipientID.contentEquals(broadcastRecipient)) {
             return false
         }
         
-        // Check if recipient matches our peer ID
         val recipientIDString = recipientID.toHexString()
         return recipientIDString == myPeerID
     }
     
-    /**
-     * Determine if we should relay this packet based on type and network conditions
-     */
-    private fun shouldRelayPacket(packet: BitchatPacket, fromPeerID: String): Boolean {
-        // Always relay if TTL is high enough (indicates important message)
-        if (packet.ttl >= 4u) {
-            Log.d(TAG, "High TTL (${packet.ttl}), relaying")
-            return true
+    private fun calculatePacketHash(packet: BitchatPacket): String {
+        val data = if (packet.signature != null) {
+            packet.signature!!
+        } else {
+            val encoded = try {
+                com.example.messcomm.internal.protocol.BinaryProtocol.encode(packet)
+            } catch (e: Exception) {
+                return ""
+            }
+            encoded
         }
         
-        // Get network size for adaptive relay probability
-        val networkSize = delegate?.getNetworkSize() ?: 1
-        
-        // Small networks always relay to ensure connectivity
-        if (networkSize <= 3) {
-            Log.d(TAG, "Small network (${networkSize} peers), relaying")
-            return true
+        return try {
+            MessageDigest.getInstance("SHA-256")
+                .digest(data)
+                .joinToString("") { "%02x".format(it) }
+        } catch (e: Exception) {
+            ""
         }
-        
-        // Apply adaptive relay probability based on network size
-        val relayProb = when {
-            networkSize <= 10 -> 1.0    // Always relay in small networks
-            networkSize <= 30 -> 0.85   // High probability for medium networks
-            networkSize <= 50 -> 0.7    // Moderate probability
-            networkSize <= 100 -> 0.55  // Lower probability for large networks
-            else -> 0.4                 // Lowest probability for very large networks
-        }
-        
-        val shouldRelay = Random.nextDouble() < relayProb
-        Log.d(TAG, "Network size: ${networkSize}, Relay probability: ${relayProb}, Decision: ${shouldRelay}")
-        
-        return shouldRelay
     }
     
-    /**
-     * Actually broadcast the packet for relay
-     */
-    private fun relayPacket(routed: RoutedPacket) {
-        Log.d(TAG, "🔄 Relaying packet type ${routed.packet.type} with TTL ${routed.packet.ttl}")
-        delegate?.broadcastPacket(routed)
+    private fun cleanupSeenPackets() {
+        if (seenPackets.size < 1000) return
+        
+        val now = System.currentTimeMillis()
+        val toRemove = seenPackets.filterValues { (now - it) > SEEN_PACKET_WINDOW_MS }.keys
+        toRemove.forEach { seenPackets.remove(it) }
     }
     
-    /**
-     * Get debug information
-     */
     fun getDebugInfo(): String {
         return buildString {
-            appendLine("=== Packet Relay Manager Debug Info ===")
-            appendLine("Relay Scope Active: ${relayScope.isActive}")
-            appendLine("My Peer ID: ${myPeerID}")
-            appendLine("Network Size: ${delegate?.getNetworkSize() ?: "unknown"}")
+            appendLine("=== Packet Relay Manager ===")
+            appendLine("Seen Packets: ${seenPackets.size}")
+            appendLine("My Peer ID: $myPeerID")
         }
     }
     
-    /**
-     * Shutdown the relay manager
-     */
     fun shutdown() {
-        Log.d(TAG, "Shutting down PacketRelayManager")
         relayScope.cancel()
+        seenPackets.clear()
     }
 }
 
-/**
- * Delegate interface for packet relay manager callbacks
- */
 interface PacketRelayManagerDelegate {
-    // Network information
     fun getNetworkSize(): Int
     fun getBroadcastRecipient(): ByteArray
-    
-    // Packet operations
     fun broadcastPacket(routed: RoutedPacket)
     fun sendToPeer(peerID: String, routed: RoutedPacket): Boolean
-}
-
-private fun hexStringToPeerBytes(hex: String): ByteArray {
-    val result = ByteArray(8)
-    var idx = 0
-    var out = 0
-    while (idx + 1 < hex.length && out < 8) {
-        val b = hex.substring(idx, idx + 2).toIntOrNull(16)?.toByte() ?: 0
-        result[out++] = b
-        idx += 2
-    }
-    return result
 }
