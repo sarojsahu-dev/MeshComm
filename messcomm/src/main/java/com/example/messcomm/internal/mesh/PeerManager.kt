@@ -2,23 +2,25 @@ package com.example.messcomm.internal.mesh
 
 import android.util.Log
 import com.example.messcomm.internal.util.AppConstants
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
-/**
- * Peer information structure with verification status
- * Compatible with iOS PeerInfo structure
- */
 data class PeerInfo(
     val id: String,
     var nickname: String,
     var isConnected: Boolean,
     var isDirectConnection: Boolean,
     var noisePublicKey: ByteArray?,
-    var signingPublicKey: ByteArray?,      // NEW: Ed25519 public key for verification
-    var isVerifiedNickname: Boolean,       // NEW: Verification status flag
-    var lastSeen: Long  // Using Long instead of Date for simplicity
+    var signingPublicKey: ByteArray?,
+    var isVerifiedNickname: Boolean,
+    var lastSeen: Long
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -57,52 +59,26 @@ data class PeerInfo(
     }
 }
 
-/**
- * Manages active peers, nicknames, RSSI tracking, and peer fingerprints
- * Extracted from BluetoothMeshService for better separation of concerns
- * 
- * Now includes centralized peer fingerprint management via PeerFingerprintManager singleton
- * and support for signed announcement verification
- */
 class PeerManager {
     
     companion object {
         private const val TAG = "PeerManager"
     }
 
-    // Centralized timeout from AppConstants
-    private val stalePeerTimeoutMs: Long = AppConstants.Mesh.STALE_PEER_TIMEOUT_MS
-    
-    // Peer tracking data - enhanced with verification status
-    private val peers = ConcurrentHashMap<String, PeerInfo>() // peerID -> PeerInfo
+    private val peers = ConcurrentHashMap<String, PeerInfo>()
     private val peerRSSI = ConcurrentHashMap<String, Int>()
     private val announcedPeers = CopyOnWriteArrayList<String>()
     private val announcedToPeers = CopyOnWriteArrayList<String>()
     
-    // Legacy fields removed: use PeerInfo map exclusively
-    
-    // Centralized fingerprint management
-    private val fingerprintManager = PeerFingerprintManager.getInstance()
-    
-    // Delegate for callbacks
     var delegate: PeerManagerDelegate? = null
-    
-    // Callback to check if a peer is directly connected (injected by BluetoothMeshService)
     var isPeerDirectlyConnected: ((String) -> Boolean)? = null
 
-    // Coroutines
     private val managerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     
     init {
         startPeriodicCleanup()
     }
 
-    // MARK: - New PeerInfo-based methods
-
-    /**
-     * Update peer information with verification data
-     * Similar to iOS updatePeer method
-     */
     fun updatePeerInfo(
         peerID: String,
         nickname: String,
@@ -116,7 +92,6 @@ class PeerManager {
         val existingPeer = peers[peerID]
         val isNewPeer = existingPeer == null
         
-        // Update or create peer info
         val peerInfo = PeerInfo(
             id = peerID,
             nickname = nickname,
@@ -130,30 +105,17 @@ class PeerManager {
         
         peers[peerID] = peerInfo
         
-        // Update derived state only
-        // No legacy maps; peers map is the single source of truth
-        // Maintain announcedPeers for first-time announce semantics
-        
         if (isNewPeer && isVerified) {
             announcedPeers.add(peerID)
             notifyPeerListUpdate()
-            Log.d(TAG, "🆕 New verified peer: $nickname ($peerID)")
             return true
-        } else if (isVerified) {
-            Log.d(TAG, "🔄 Updated verified peer: $nickname ($peerID)")
-        } else {
-            Log.d(TAG, "⚠️ Unverified peer announcement from: $nickname ($peerID)")
         }
         
         return false
     }
 
-    /**
-     * Get peer info with dynamic direct connection status
-     */
     fun getPeerInfo(peerID: String): PeerInfo? {
         return peers[peerID]?.let { info ->
-            // Dynamically check direct connection status from ConnectionManager
             val isDirect = isPeerDirectlyConnected?.invoke(peerID) ?: false
             if (info.isDirectConnection != isDirect) {
                 info.copy(isDirectConnection = isDirect)
@@ -163,16 +125,10 @@ class PeerManager {
         }
     }
 
-    /**
-     * Check if peer is verified
-     */
     fun isPeerVerified(peerID: String): Boolean {
         return peers[peerID]?.isVerifiedNickname == true
     }
 
-    /**
-     * Get all verified peers with dynamic direct connection status
-     */
     fun getVerifiedPeers(): Map<String, PeerInfo> {
         return peers.filterValues { it.isVerifiedNickname }.mapValues { (_, info) ->
             val isDirect = isPeerDirectlyConnected?.invoke(info.id) ?: false
@@ -180,19 +136,10 @@ class PeerManager {
         }
     }
 
-    /**
-     * Force a peer list update notification.
-     * Call this when connection state changes to refresh UI badges.
-     */
     fun refreshPeerList() {
         notifyPeerListUpdate()
     }
 
-    // MARK: - Legacy Methods (maintained for compatibility)
-
-    /**
-     * Update peer last seen timestamp
-     */
     fun updatePeerLastSeen(peerID: String) {
         if (peerID != "unknown") {
             peers[peerID]?.let { info ->
@@ -201,14 +148,9 @@ class PeerManager {
         }
     }
     
-    /**
-     * Add or update peer with nickname
-     * Maintained for compatibility. Uses peers map exclusively now.
-     */
     fun addOrUpdatePeer(peerID: String, nickname: String): Boolean {
         if (peerID == "unknown") return false
         
-        // Clean up stale peer IDs with the same nickname (exact same logic as iOS)
         val now = System.currentTimeMillis()
         val stalePeerIDs = mutableListOf<String>()
         peers.forEach { (existingPeerID, info) ->
@@ -220,15 +162,12 @@ class PeerManager {
             }
         }
         
-        // Remove stale peer IDs
         stalePeerIDs.forEach { stalePeerID ->
             removePeer(stalePeerID, notifyDelegate = false)
         }
         
-        // Check if this is a new peer announcement
         val isFirstAnnounce = !announcedPeers.contains(peerID)
         
-        // Update peer data
         val existing = peers[peerID]
         if (existing != null) {
             peers[peerID] = existing.copy(nickname = nickname, lastSeen = now, isConnected = true)
@@ -245,92 +184,59 @@ class PeerManager {
             )
         }
         
-        // Handle first announcement
         if (isFirstAnnounce) {
             announcedPeers.add(peerID)
             notifyPeerListUpdate()
             return true
         }
-        Log.d(TAG, "Updated peer: $peerID ($nickname)")
         return false
     }
     
-    /**
-     * Remove peer
-     */
     fun removePeer(peerID: String, notifyDelegate: Boolean = true) {
         val removed = peers.remove(peerID)
         peerRSSI.remove(peerID)
         announcedPeers.remove(peerID)
         announcedToPeers.remove(peerID)
         
-        // Also remove fingerprint mappings
-        fingerprintManager.removePeer(peerID)
-        
         if (notifyDelegate && removed != null) {
-            // Notify specific removal event then list update
             try { delegate?.onPeerRemoved(peerID) } catch (_: Exception) {}
             notifyPeerListUpdate()
         }
     }
     
-    /**
-     * Update peer RSSI
-     */
     fun updatePeerRSSI(peerID: String, rssi: Int) {
         if (peerID != "unknown") {
             peerRSSI[peerID] = rssi
         }
     }
     
-    /**
-     * Check if peer has been announced to
-     */
     fun hasAnnouncedToPeer(peerID: String): Boolean {
         return announcedToPeers.contains(peerID)
     }
     
-    /**
-     * Mark peer as announced to
-     */
     fun markPeerAsAnnouncedTo(peerID: String) {
         if (!announcedToPeers.contains(peerID)) {
             announcedToPeers.add(peerID)
         }
     }
     
-    /**
-     * Check if peer is active
-     */
     fun isPeerActive(peerID: String): Boolean {
         val info = peers[peerID] ?: return false
         return info.isConnected
     }
     
-    /**
-     * Get peer nickname
-     */
     fun getPeerNickname(peerID: String): String? {
         return peers[peerID]?.nickname
     }
     
-    /**
-     * Get all peer nicknames
-     */
     fun getAllPeerNicknames(): Map<String, String> {
         return peers.mapValues { it.value.nickname }
     }
     
-    /**
-     * Get all peer RSSI values
-     */
     fun getAllPeerRSSI(): Map<String, Int> {
         return peerRSSI.toMap()
     }
     
-    /**
-     * Get list of active peer IDs
-     */
     fun getActivePeerIDs(): List<String> {
         return peers.filterValues { it.isConnected }
             .keys
@@ -338,87 +244,44 @@ class PeerManager {
             .sorted()
     }
     
-    /**
-     * Get active peer count
-     */
     fun getActivePeerCount(): Int {
         return getActivePeerIDs().size
     }
     
-    /**
-     * Clear all peer data
-     */
     fun clearAllPeers() {
         peers.clear()
         peerRSSI.clear()
         announcedPeers.clear()
         announcedToPeers.clear()
-        
-        // Also clear fingerprint mappings
-        fingerprintManager.clearAllFingerprints()
-        
         notifyPeerListUpdate()
     }
     
-    /**
-     * Get debug information
-     */
     fun getDebugInfo(addressPeerMap: Map<String, String>? = null): String {
         val now = System.currentTimeMillis()
         val activeIds = getActivePeerIDs().toSet()
         return buildString {
-            appendLine("=== Peer Manager Debug Info ===")
+            appendLine("=== Peer Manager ===")
             appendLine("Active Peers: ${activeIds.size}")
             peers.forEach { (peerID, storedInfo) ->
-                // Use dynamic direct status for debug log accuracy
                 val isDirect = isPeerDirectlyConnected?.invoke(peerID) ?: false
                 val info = if (storedInfo.isDirectConnection != isDirect) storedInfo.copy(isDirectConnection = isDirect) else storedInfo
                 
                 val timeSince = (now - info.lastSeen) / 1000
                 val rssi = peerRSSI[peerID]?.let { "${it} dBm" } ?: "No RSSI"
                 val deviceAddress = addressPeerMap?.entries?.find { it.value == peerID }?.key
-                val addressInfo = deviceAddress?.let { " [Device: $it]" } ?: " [Device: Unknown]"
+                val addressInfo = deviceAddress?.let { " [Device: $it]" } ?: ""
                 val status = if (activeIds.contains(peerID)) "ACTIVE" else "INACTIVE"
                 val direct = if (info.isDirectConnection) "DIRECT" else "ROUTED"
                 appendLine("  - $peerID (${info.nickname})$addressInfo - $status/$direct, last seen ${timeSince}s ago, RSSI: $rssi")
             }
-            appendLine("Announced Peers: ${announcedPeers.size}")
-            appendLine("Announced To Peers: ${announcedToPeers.size}")
         }
     }
     
-    /**
-     * Get debug information with device addresses
-     */
-    fun getDebugInfoWithDeviceAddresses(addressPeerMap: Map<String, String>): String {
-        return buildString {
-            appendLine("=== Device Address to Peer Mapping ===")
-            if (addressPeerMap.isEmpty()) {
-                appendLine("No device address mappings available")
-            } else {
-                addressPeerMap.forEach { (deviceAddress, peerID) ->
-                    val nickname = peers[peerID]?.nickname ?: "Unknown"
-                    val isActive = isPeerActive(peerID)
-                    val status = if (isActive) "ACTIVE" else "INACTIVE"
-                    appendLine("  Device: $deviceAddress -> Peer: $peerID ($nickname) [$status]")
-                }
-            }
-            appendLine()
-            appendLine(getDebugInfo(addressPeerMap))
-        }
-    }
-    
-    /**
-     * Notify delegate of peer list updates
-     */
     private fun notifyPeerListUpdate() {
         val peerList = getActivePeerIDs()
         delegate?.onPeerListUpdated(peerList)
     }
     
-    /**
-     * Start periodic cleanup of stale peers
-     */
     private fun startPeriodicCleanup() {
         managerScope.launch {
             while (isActive) {
@@ -428,13 +291,10 @@ class PeerManager {
         }
     }
     
-    /**
-     * Clean up stale peers (same 3-minute threshold as iOS)
-     */
     private fun cleanupStalePeers() {
         val now = System.currentTimeMillis()
         
-        val peersToRemove = peers.filterValues { (now - it.lastSeen) > stalePeerTimeoutMs }
+        val peersToRemove = peers.filterValues { (now - it.lastSeen) > AppConstants.Mesh.STALE_PEER_TIMEOUT_MS }
             .keys
             .toList()
         
@@ -442,101 +302,14 @@ class PeerManager {
             Log.d(TAG, "Removing stale peer: $peerID")
             removePeer(peerID)
         }
-        
-        if (peersToRemove.isNotEmpty()) {
-            Log.d(TAG, "Cleaned up ${peersToRemove.size} stale peers")
-        }
     }
     
-    // MARK: - Fingerprint Management (Centralized)
-    
-    /**
-     * Store fingerprint for a peer after successful Noise handshake
-     * This should only be called when a Noise session is established
-     * 
-     * @param peerID The peer's ID
-     * @param publicKey The peer's static public key from Noise handshake
-     */
-    fun storeFingerprintForPeer(peerID: String, publicKey: ByteArray): String {
-        return fingerprintManager.storeFingerprintForPeer(peerID, publicKey)
-    }
-    
-    /**
-     * Update peer ID mapping for peer ID rotation
-     * 
-     * @param oldPeerID The previous peer ID (nullable)
-     * @param newPeerID The new peer ID
-     * @param fingerprint The persistent fingerprint
-     */
-    fun updatePeerIDMapping(oldPeerID: String?, newPeerID: String, fingerprint: String) {
-        fingerprintManager.updatePeerIDMapping(oldPeerID, newPeerID, fingerprint)
-    }
-    
-    /**
-     * Get fingerprint for a specific peer
-     * 
-     * @param peerID The peer ID to look up
-     * @return The fingerprint if found, null otherwise
-     */
-    fun getFingerprintForPeer(peerID: String): String? {
-        return fingerprintManager.getFingerprintForPeer(peerID)
-    }
-    
-    /**
-     * Get current peer ID for a specific fingerprint
-     * 
-     * @param fingerprint The fingerprint to look up
-     * @return The current peer ID if found, null otherwise
-     */
-    fun getPeerIDForFingerprint(fingerprint: String): String? {
-        return fingerprintManager.getPeerIDForFingerprint(fingerprint)
-    }
-    
-    /**
-     * Check if we have a fingerprint for a specific peer
-     * 
-     * @param peerID The peer ID to check
-     * @return True if we have a fingerprint for this peer, false otherwise
-     */
-    fun hasFingerprintForPeer(peerID: String): Boolean {
-        return fingerprintManager.hasFingerprintForPeer(peerID)
-    }
-    
-    /**
-     * Get all current peer ID to fingerprint mappings
-     * 
-     * @return Immutable copy of all mappings
-     */
-    fun getAllPeerFingerprints(): Map<String, String> {
-        return fingerprintManager.getAllPeerFingerprints()
-    }
-    
-    /**
-     * Clear all fingerprint mappings (used for emergency clear)
-     */
-    fun clearAllFingerprints() {
-        fingerprintManager.clearAllFingerprints()
-    }
-    
-    /**
-     * Get fingerprint manager debug info
-     */
-    fun getFingerprintDebugInfo(): String {
-        return fingerprintManager.getDebugInfo()
-    }
-    
-    /**
-     * Shutdown the manager
-     */
     fun shutdown() {
         managerScope.cancel()
         clearAllPeers()
     }
 }
 
-/**
- * Delegate interface for peer manager callbacks
- */
 interface PeerManagerDelegate {
     fun onPeerListUpdated(peerIDs: List<String>)
     fun onPeerRemoved(peerID: String)
