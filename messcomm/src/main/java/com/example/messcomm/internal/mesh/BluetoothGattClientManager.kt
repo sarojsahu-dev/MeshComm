@@ -12,6 +12,7 @@ import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.ParcelUuid
 import android.util.Log
@@ -94,7 +95,7 @@ class BluetoothGattClientManager(
             Log.d(TAG, "GATT client already active; start is a no-op")
             return true
         }
-        if (!permissionManager.hasBluetoothPermissions()) {
+        if (!permissionManager.hasRequiredPermissions()) {
             Log.e(TAG, "Missing Bluetooth permissions")
             return false
         }
@@ -112,12 +113,7 @@ class BluetoothGattClientManager(
         isActive = true
 
         connectionScope.launch {
-            if (powerManager.shouldUseDutyCycle()) {
-                Log.i(TAG, "Using power-aware duty cycling")
-            } else {
-                startScanning()
-            }
-
+            // PowerManager now controls scanning via delegate callbacks
             // Start RSSI monitoring
             startRSSIMonitoring()
         }
@@ -208,7 +204,7 @@ class BluetoothGattClientManager(
     private fun startScanning() {
         // Respect debug setting
         val enabled = try { DebugSettingsManager.getInstance().gattClientEnabled.value } catch (_: Exception) { true }
-        if (!permissionManager.hasBluetoothPermissions() || bleScanner == null || !isActive || !enabled) return
+        if (!permissionManager.hasRequiredPermissions() || bleScanner == null || !isActive || !enabled) return
 
         // Rate limit scan starts to prevent "scanning too frequently" errors
         val currentTime = System.currentTimeMillis()
@@ -237,6 +233,10 @@ class BluetoothGattClientManager(
             .build()
 
         val scanFilters = listOf(scanFilter)
+        
+        val scanSettings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .build()
 
         Log.d(TAG, "Starting BLE scan with target service UUID: ${AppConstants.Mesh.Gatt.SERVICE_UUID}")
 
@@ -283,7 +283,7 @@ class BluetoothGattClientManager(
             lastScanStartTime = currentTime
             isCurrentlyScanning = true
 
-            bleScanner.startScan(scanFilters, powerManager.getScanSettings(), scanCallback)
+            bleScanner.startScan(scanFilters, scanSettings, scanCallback)
             Log.d(TAG, "BLE scan started successfully")
         } catch (e: Exception) {
             Log.e(TAG, "Exception starting scan: ${e.message}")
@@ -296,7 +296,7 @@ class BluetoothGattClientManager(
      */
     @Suppress("DEPRECATION")
     private fun stopScanning() {
-        if (!permissionManager.hasBluetoothPermissions() || bleScanner == null) return
+        if (!permissionManager.hasRequiredPermissions() || bleScanner == null) return
 
         if (isCurrentlyScanning) {
             try {
@@ -361,23 +361,6 @@ class BluetoothGattClientManager(
             )
         } catch (_: Exception) { }
 
-        // Power-aware RSSI filtering
-        if (rssi < powerManager.getRSSIThreshold()) {
-            Log.d(TAG, "Skipping device $deviceAddress due to weak signal: $rssi < ${powerManager.getRSSIThreshold()}")
-            // Even if we skip connecting, still publish scan result to debug UI
-            try {
-                DebugSettingsManager.getInstance().addScanResult(
-                    DebugScanResult(
-                        deviceName = device.name,
-                        deviceAddress = deviceAddress,
-                        rssi = rssi,
-                        peerID = peerID
-                    )
-                )
-            } catch (_: Exception) { }
-            return
-        }
-
         // Check if already connected OR already attempting to connect
         if (connectionTracker.isDeviceConnected(deviceAddress)) {
             return
@@ -410,7 +393,7 @@ class BluetoothGattClientManager(
      */
     @Suppress("DEPRECATION")
     private fun connectToDevice(device: BluetoothDevice, rssi: Int, peerID: String? = null) {
-        if (!permissionManager.hasBluetoothPermissions()) return
+        if (!permissionManager.hasRequiredPermissions()) return
 
         val deviceAddress = device.address
         Log.i(TAG, "Connecting to bitchat device: $deviceAddress (peerID: $peerID)")
@@ -576,14 +559,7 @@ class BluetoothGattClientManager(
         connectionScope.launch {
             stopScanning()
             delay(1000) // Extra delay to avoid rate limiting
-
-            if (powerManager.shouldUseDutyCycle()) {
-                Log.i(TAG, "Switching to duty cycle scanning mode")
-                // Duty cycle will handle scanning
-            } else {
-                Log.i(TAG, "Switching to continuous scanning mode")
-                startScanning()
-            }
+            startScanning()
         }
     }
 }

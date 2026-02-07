@@ -1,6 +1,15 @@
 package com.example.messcomm.internal.mesh
 
-import android.bluetooth.*
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothGattServer
+import android.bluetooth.BluetoothGattServerCallback
+import android.bluetooth.BluetoothGattService
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
@@ -14,7 +23,6 @@ import com.example.messcomm.internal.util.debug.DebugSettingsManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.util.*
 
 /**
  * Manages GATT server operations, advertising, and server-side connections
@@ -74,7 +82,7 @@ class BluetoothGattServerManager(
             Log.d(TAG, "GATT server already active; start is a no-op")
             return true
         }
-        if (!permissionManager.hasBluetoothPermissions()) {
+        if (!permissionManager.hasRequiredPermissions()) {
             Log.e(TAG, "Missing Bluetooth permissions")
             return false
         }
@@ -151,7 +159,7 @@ class BluetoothGattServerManager(
      */
     @Suppress("DEPRECATION")
     private fun setupGattServer() {
-        if (!permissionManager.hasBluetoothPermissions()) return
+        if (!permissionManager.hasRequiredPermissions()) return
         
         val serverCallback = object : BluetoothGattServerCallback() {
             override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
@@ -326,7 +334,7 @@ class BluetoothGattServerManager(
         val enabled = try { DebugSettingsManager.getInstance().gattServerEnabled.value } catch (_: Exception) { true }
 
         // Guard conditions – never throw here to avoid crashing the app from a background coroutine
-        if (!permissionManager.hasBluetoothPermissions()) {
+        if (!permissionManager.hasRequiredPermissions()) {
             Log.w(TAG, "Not starting advertising: missing Bluetooth permissions")
             return
         }
@@ -351,7 +359,11 @@ class BluetoothGattServerManager(
             return
         }
 
-        val settings = powerManager.getAdvertiseSettings()
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .setConnectable(true)
+            .build()
         
         val data = AdvertiseData.Builder()
             .addServiceUuid(ParcelUuid(AppConstants.Mesh.Gatt.SERVICE_UUID))
@@ -376,7 +388,7 @@ class BluetoothGattServerManager(
         advertiseCallback = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
                 val mode = try {
-                    powerManager.getPowerInfo().split("Current Mode: ")[1].split("\n")[0]
+                    powerManager.getCurrentMode().toString()
                 } catch (_: Exception) { "unknown" }
                 Log.i(TAG, "Advertising started (power mode: $mode) with stable ID: ${peerIDBytes.joinToString("") { "%02x".format(it) }}")
             }
@@ -400,7 +412,7 @@ class BluetoothGattServerManager(
      */
     @Suppress("DEPRECATION")
     private fun stopAdvertising() {
-        if (!permissionManager.hasBluetoothPermissions() || bleAdvertiser == null) return
+        if (!permissionManager.hasRequiredPermissions() || bleAdvertiser == null) return
         try {
             advertiseCallback?.let { cb -> bleAdvertiser.stopAdvertising(cb) }
         } catch (e: Exception) {
