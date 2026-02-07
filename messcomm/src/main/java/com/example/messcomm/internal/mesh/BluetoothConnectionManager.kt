@@ -31,7 +31,7 @@ class BluetoothConnectionManager(
 
     private val connectionScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val permissionManager = BluetoothPermissionManager(context)
-    private val powerManager = PowerManager(context.applicationContext)
+    private val powerManager = PowerManager()
     private val connectionTracker = BluetoothConnectionTracker(connectionScope, powerManager)
     private val packetBroadcaster = BluetoothPacketBroadcaster(connectionScope, connectionTracker, fragmentManager, myPeerID)
 
@@ -102,7 +102,7 @@ class BluetoothConnectionManager(
     fun startServices(): Boolean {
         Log.i(TAG, "Starting Bluetooth services")
 
-        if (!permissionManager.hasBluetoothPermissions()) {
+        if (!permissionManager.hasRequiredPermissions()) {
             Log.e(TAG, "Missing Bluetooth permissions")
             return false
         }
@@ -211,10 +211,10 @@ class BluetoothConnectionManager(
             appendLine("=== Bluetooth Connection Manager ===")
             appendLine("Active: $isActive")
             appendLine("Bluetooth Enabled: ${bluetoothAdapter?.isEnabled}")
-            appendLine("Has Permissions: ${permissionManager.hasBluetoothPermissions()}")
+            appendLine("Has Permissions: ${permissionManager.hasRequiredPermissions()}")
             appendLine("GATT Server Active: ${serverManager.getGattServer() != null}")
             appendLine()
-            appendLine(powerManager.getPowerInfo())
+            appendLine(powerManager.getDebugInfo())
             appendLine()
             appendLine(connectionTracker.getDebugInfo())
         }
