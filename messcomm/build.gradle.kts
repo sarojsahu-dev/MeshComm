@@ -44,6 +44,10 @@ dependencies {
     // Cryptography
     implementation(libs.bundles.cryptography)
 
+    // Lifecycle
+    implementation(libs.bundles.lifecycle)
+    implementation(libs.androidx.lifecycle.process)
+
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
     implementation(libs.material)
