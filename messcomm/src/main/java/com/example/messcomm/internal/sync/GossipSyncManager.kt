@@ -4,6 +4,7 @@ import android.util.Log
 import com.example.messcomm.internal.model.RequestSyncPacket
 import com.example.messcomm.internal.protocol.BitchatPacket
 import com.example.messcomm.internal.protocol.MessageType
+import com.example.messcomm.internal.protocol.SpecialRecipients
 import com.example.messcomm.internal.util.AppConstants
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -80,8 +81,8 @@ class GossipSyncManager(
 
     fun onPublicPacketSeen(packet: BitchatPacket) {
         val mt = MessageType.fromValue(packet.type)
-        val isBroadcastMessage = (mt == MessageType.MESSAGE && 
-            (packet.recipientID == null || packet.recipientID.contentEquals(ByteArray(8))))
+        val isBroadcastMessage = (mt == MessageType.MESSAGE &&
+            (packet.recipientID == null || packet.recipientID.contentEquals(SpecialRecipients.BROADCAST)))
         val isAnnouncement = (mt == MessageType.ANNOUNCE)
         
         if (!isBroadcastMessage && !isAnnouncement) return
