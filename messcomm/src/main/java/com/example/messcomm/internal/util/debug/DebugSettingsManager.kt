@@ -17,6 +17,7 @@ import kotlin.collections.forEach
 /**
  * Debug settings manager for controlling debug features and collecting debug data
  */
+@OptIn(ExperimentalStdlibApi::class)
 class DebugSettingsManager private constructor() {
     // NOTE: This singleton is referenced from mesh layer. Keep in ui.debug but avoid Compose deps.
 

@@ -3,10 +3,10 @@ package com.example.messcomm.internal.services
 import android.content.Context
 import android.util.Log
 import com.example.messcomm.internal.mesh.BluetoothMeshService
-import com.example.messcomm.internal.model.ReadReceipt
 
 /**
- * Routes messages between BLE mesh and Nostr transports, matching iOS behavior.
+ * Routes messages within BLE mesh transport.
+ * Queues messages when peers are not yet connected/session-established.
  */
 class MessageRouter private constructor(
     private val context: Context,
@@ -26,14 +26,8 @@ class MessageRouter private constructor(
             mesh: BluetoothMeshService
         ): MessageRouter {
             val instance = INSTANCE ?: synchronized(this) {
-                INSTANCE ?: run {
-                    MessageRouter(context.applicationContext, mesh).also { router ->
-                        try {
-                            FavoritesPersistenceService.shared
-                                .addListener(router.favoriteListener)
-                        } catch (_: Exception) {}
-                        INSTANCE = router
-                    }
+                INSTANCE ?: MessageRouter(context.applicationContext, mesh).also {
+                    INSTANCE = it
                 }
             }
             instance.mesh = mesh
@@ -44,19 +38,6 @@ class MessageRouter private constructor(
     // Outbox: peerID -> queued (content, nickname, messageID)
     private val outbox =
         mutableMapOf<String, MutableList<Triple<String, String, String>>>()
-
-    // Listener for favorites changes to flush outbox when identity becomes routable
-    private val favoriteListener = object : FavoritesChangeListener {
-
-        override fun onFavoriteChanged(noiseKeyHex: String) {
-            flushOutboxFor(noiseKeyHex)
-            flushOutboxFor(noiseKeyHex.take(16))
-        }
-
-        override fun onAllCleared() {
-            // Leave queued messages untouched
-        }
-    }
 
     fun sendPrivate(
         content: String,
@@ -84,38 +65,8 @@ class MessageRouter private constructor(
         }
     }
 
-    fun sendReadReceipt(receipt: ReadReceipt, toPeerID: String) {
-        if (
-            mesh.getPeerInfo(toPeerID)?.isConnected == true &&
-            mesh.hasEstablishedSession(toPeerID)
-        ) {
-            Log.d(
-                TAG,
-                "Routing READ via mesh to ${toPeerID.take(8)}… " +
-                        "id=${receipt.originalMessageID.take(8)}…"
-            )
-            mesh.sendReadReceipt(
-                receipt.originalMessageID,
-                toPeerID,
-                mesh.getPeerNicknames()[toPeerID] ?: mesh.myPeerID
-            )
-        }
-    }
-
-    fun sendDeliveryAck(messageID: String, toPeerID: String) {
-        // Mesh delivery ACKs handled automatically by receiver
-        // No-op if mesh path is unavailable
-    }
-
-    fun sendFavoriteNotification(toPeerID: String, isFavorite: Boolean) {
-        if (mesh.getPeerInfo(toPeerID)?.isConnected == true) {
-            val content =
-                if (isFavorite) "[FAVORITED]" else "[UNFAVORITED]"
-            val nickname =
-                mesh.getPeerNicknames()[toPeerID] ?: toPeerID
-            mesh.sendPrivateMessage(content, toPeerID, nickname)
-        }
-    }
+    // Note: Delivery ACKs are handled automatically by the mesh receiver.
+    // Read receipts are not currently implemented in the offline mesh SDK.
 
     fun flushOutboxFor(peerID: String) {
         val queued = outbox[peerID] ?: return

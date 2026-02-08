@@ -19,6 +19,7 @@ import kotlinx.coroutines.cancel
 import java.util.Date
 import java.util.UUID
 
+@OptIn(ExperimentalStdlibApi::class)
 class MessageHandler(private val myPeerID: String, private val appContext: Context) {
     
     companion object {

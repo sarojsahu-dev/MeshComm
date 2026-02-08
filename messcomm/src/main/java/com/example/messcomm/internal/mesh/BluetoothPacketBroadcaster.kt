@@ -38,6 +38,7 @@ import java.util.concurrent.ConcurrentHashMap
  * Hosts a GATT client.
  * Reads/writes to the peripheral’s characteristics.
  */
+@OptIn(ExperimentalStdlibApi::class)
 class BluetoothPacketBroadcaster(
     private val connectionScope: CoroutineScope,
     private val connectionTracker: BluetoothConnectionTracker,
