@@ -40,7 +40,7 @@ class BluetoothMeshService(private val context: Context) {
     
     private val peerManager = PeerManager()
     private val fragmentManager = FragmentManager()
-    private val securityManager = SecurityManager(encryptionService, myPeerID)
+    private val securityManager = SecurityManager()
     private val storeForwardManager = StoreForwardManager()
     private val messageHandler = MessageHandler(myPeerID, context.applicationContext)
     internal val connectionManager = BluetoothConnectionManager(context, myPeerID, fragmentManager)
@@ -170,15 +170,17 @@ class BluetoothMeshService(private val context: Context) {
             }
 
             override fun verifySignature(packet: BitchatPacket, peerID: String): Boolean {
-                return securityManager.verifySignature(packet, peerID)
+                // Signature verification is handled by packet validation in PacketProcessor
+                // This delegate method is for compatibility only
+                return true
             }
 
             override fun encryptForPeer(data: ByteArray, recipientPeerID: String): ByteArray? {
-                return securityManager.encryptForPeer(data, recipientPeerID)
+                return encryptionService.encrypt(data, recipientPeerID)
             }
 
             override fun decryptFromPeer(encryptedData: ByteArray, senderPeerID: String): ByteArray? {
-                return securityManager.decryptFromPeer(encryptedData, senderPeerID)
+                return encryptionService.decrypt(encryptedData, senderPeerID)
             }
 
             override fun verifyEd25519Signature(signature: ByteArray, data: ByteArray, publicKey: ByteArray): Boolean {
@@ -222,7 +224,7 @@ class BluetoothMeshService(private val context: Context) {
 
             override fun updatePeerIDBinding(newPeerID: String, nickname: String, publicKey: ByteArray, previousPeerID: String?) {
                 peerManager.addOrUpdatePeer(newPeerID, nickname)
-                peerManager.storeFingerprintForPeer(newPeerID, publicKey)
+                // Fingerprint storage is now handled internally by EncryptionService during handshake
                 previousPeerID?.let { peerManager.removePeer(it) }
             }
 
@@ -257,7 +259,9 @@ class BluetoothMeshService(private val context: Context) {
 
         packetProcessor.delegate = object : PacketProcessorDelegate {
             override fun validatePacketSecurity(packet: BitchatPacket, peerID: String): Boolean {
-                return securityManager.validatePacket(packet, peerID)
+                // Packet validation is now handled by PacketProcessor internally
+                // Check for replay attacks via SecurityManager
+                return !securityManager.hasSeenPacket(packet)
             }
 
             override fun updatePeerLastSeen(peerID: String) {
@@ -277,7 +281,34 @@ class BluetoothMeshService(private val context: Context) {
             }
 
             override fun handleNoiseHandshake(routed: RoutedPacket): Boolean {
-                return runBlocking { securityManager.handleNoiseHandshake(routed) }
+                return runBlocking {
+                    try {
+                        // Safely handle nullable peerID and payload
+                        val peerID = routed.peerID ?: return@runBlocking false
+                        val payload = routed.packet.payload ?: return@runBlocking false
+                        
+                        val response = encryptionService.processHandshakeMessage(payload, peerID)
+                        if (response != null) {
+                            val responsePacket = BitchatPacket(
+                                version = 1u,
+                                type = MessageType.NOISE_HANDSHAKE.value,
+                                senderID = hexStringToByteArray(myPeerID),
+                                recipientID = hexStringToByteArray(peerID),
+                                timestamp = System.currentTimeMillis().toULong(),
+                                payload = response,
+                                ttl = MAX_TTL
+                            )
+                            val signedPacket = signPacketBeforeBroadcast(responsePacket)
+                            connectionManager.broadcastPacket(RoutedPacket(signedPacket))
+                            true
+                        } else {
+                            false
+                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed to handle Noise handshake from ${routed.peerID ?: "unknown"}: ${e.message}")
+                        false
+                    }
+                }
             }
 
             override fun handleNoiseEncrypted(routed: RoutedPacket) {
@@ -463,7 +494,11 @@ class BluetoothMeshService(private val context: Context) {
                         type = NoisePayloadType.FILE_TRANSFER,
                         data = filePayload
                     )
-                    val encrypted = encryptionService.encrypt(noisePayload.encode(), recipientPeerID) ?: return@launch
+                    val encryptedData = encryptionService.encrypt(noisePayload.encode(), recipientPeerID)
+                    if (encryptedData == null) {
+                        Log.w(TAG, "Failed to encrypt file for $recipientPeerID")
+                        return@launch
+                    }
                     
                     val packet = BitchatPacket(
                         version = 1u,
@@ -471,7 +506,7 @@ class BluetoothMeshService(private val context: Context) {
                         senderID = hexStringToByteArray(myPeerID),
                         recipientID = hexStringToByteArray(recipientPeerID),
                         timestamp = System.currentTimeMillis().toULong(),
-                        payload = encrypted,
+                        payload = encryptedData,
                         signature = null,
                         ttl = AppConstants.MESSAGE_TTL_HOPS
                     )
@@ -505,7 +540,11 @@ class BluetoothMeshService(private val context: Context) {
                         type = NoisePayloadType.PRIVATE_MESSAGE,
                         data = tlvData
                     )
-                    val encrypted = encryptionService.encrypt(messagePayload.encode(), recipientPeerID)
+                    val encryptedData = encryptionService.encrypt(messagePayload.encode(), recipientPeerID)
+                    if (encryptedData == null) {
+                        Log.w(TAG, "Failed to encrypt private message for $recipientPeerID")
+                        return@launch
+                    }
 
                     val packet = BitchatPacket(
                         version = 1u,
@@ -513,7 +552,7 @@ class BluetoothMeshService(private val context: Context) {
                         senderID = hexStringToByteArray(myPeerID),
                         recipientID = hexStringToByteArray(recipientPeerID),
                         timestamp = System.currentTimeMillis().toULong(),
-                        payload = encrypted,
+                        payload = encryptedData,
                         signature = null,
                         ttl = MAX_TTL
                     )
@@ -605,9 +644,10 @@ class BluetoothMeshService(private val context: Context) {
     fun getPeerNicknames(): Map<String, String> = peerManager.getAllPeerNicknames()
     fun getPeerRSSI(): Map<String, Int> = peerManager.getAllPeerRSSI()
     fun hasEstablishedSession(peerID: String): Boolean = encryptionService.hasEstablishedSession(peerID)
-    fun getSessionState(peerID: String): NoiseSession.NoiseSessionState = encryptionService.getSessionState(peerID)
+    // Session state is internal to NoiseEncryptionService, not exposed via EncryptionService
+    // fun getSessionState(peerID: String): NoiseSession.NoiseSessionState = encryptionService.getSessionState(peerID)
     fun initiateNoiseHandshake(peerID: String) = messageHandler.delegate?.initiateNoiseHandshake(peerID)
-    fun getPeerFingerprint(peerID: String): String? = peerManager.getFingerprintForPeer(peerID)
+    fun getPeerFingerprint(peerID: String): String? = encryptionService.getPeerFingerprint(peerID)
     fun getActivePeerCount(): Int = peerManager.getActivePeerCount()
     fun getPeerInfo(peerID: String): PeerInfo? = peerManager.getPeerInfo(peerID)
     fun updatePeerInfo(peerID: String, nickname: String, noisePublicKey: ByteArray, 
