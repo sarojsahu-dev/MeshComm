@@ -134,17 +134,27 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun getRequiredPermissions(): Array<String> {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            // Android 12+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // Android 13+ (API 33+)
             arrayOf(
                 Manifest.permission.BLUETOOTH_SCAN,
                 Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_ADVERTISE
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.READ_MEDIA_IMAGES
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Android 12 (API 31-32)
+            arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.READ_EXTERNAL_STORAGE
             )
         } else {
             // Android 11 and below
             arrayOf(
-                Manifest.permission.ACCESS_FINE_LOCATION
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.READ_EXTERNAL_STORAGE
             )
         }
     }
@@ -329,7 +339,8 @@ class MainActivity : ComponentActivity() {
         }
 
         override fun onFileReceived(file: ReceivedFile) {
-            Log.i(TAG, "📎 FILE RECEIVED from ${file.senderNickname}: ${file.fileName} (${file.data.size} bytes)")
+            val fileType = if (file.isPrivate) "PRIVATE" else "PUBLIC"
+            Log.i(TAG, "📎 $fileType FILE RECEIVED from ${file.senderNickname}: ${file.fileName} (${file.data.size} bytes)")
 
             try {
                 // Save file to cache directory
@@ -340,7 +351,7 @@ class MainActivity : ComponentActivity() {
                     id = UUID.randomUUID().toString(),
                     senderNickname = file.senderNickname,
                     content = "[Image: ${file.fileName}]",
-                    isPrivate = true,
+                    isPrivate = file.isPrivate,
                     timestamp = System.currentTimeMillis(),
                     isOutgoing = false,
                     imageUri = Uri.fromFile(cacheFile).toString()
@@ -515,6 +526,68 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun sendImagePublic(uri: Uri) {
+        val service = meshService ?: run {
+            Log.w(TAG, "Cannot send - mesh not initialized")
+            return
+        }
+
+        try {
+            // Read file from URI
+            val inputStream = contentResolver.openInputStream(uri) ?: run {
+                Log.e(TAG, "❌ Cannot read file from URI")
+                return
+            }
+
+            val fileBytes = inputStream.readBytes()
+            inputStream.close()
+
+            // Get filename from URI
+            val fileName = uri.lastPathSegment ?: "image_${System.currentTimeMillis()}.jpg"
+
+            // Get MIME type
+            val mimeType = contentResolver.getType(uri) ?: "image/jpeg"
+
+            // Create temporary file
+            val tempFile = File(cacheDir, fileName)
+            tempFile.writeBytes(fileBytes)
+
+            val meshFile = MeshFile(
+                path = tempFile.absolutePath,
+                name = fileName,
+                size = fileBytes.size.toLong(),
+                mimeType = mimeType
+            )
+
+            Log.i(TAG, "📤 Broadcasting IMAGE publicly: $fileName (${fileBytes.size} bytes)")
+
+            // Track progress
+            val transferID = service.sendFilePublic(meshFile) { sent, total ->
+                statusText = "Broadcasting: $sent/$total chunks"
+                Log.d(TAG, "   Progress: $sent/$total chunks")
+            }
+
+            // Add to chat immediately
+            val chatMsg = ChatMessage(
+                id = transferID,
+                senderNickname = nickname,
+                content = "[Image: $fileName]",
+                isPrivate = false,
+                timestamp = System.currentTimeMillis(),
+                isOutgoing = true,
+                imageUri = uri.toString()
+            )
+
+            messages.add(chatMsg)
+            Log.i(TAG, "✅ Public image broadcast initiated (ID: $transferID)")
+            statusText = "✅ Image broadcast to all"
+
+        } catch (e: Exception) {
+            Log.e(TAG, "❌ Failed to broadcast image: ${e.message}", e)
+            statusText = "⚠️ Image broadcast failed"
+        }
+    }
+
     // ============================================================
     // COMPOSE UI
     // ============================================================
@@ -525,11 +598,18 @@ class MainActivity : ComponentActivity() {
         val listState = rememberLazyListState()
         val coroutineScope = rememberCoroutineScope()
 
-        // Image picker launcher
-        val imagePickerLauncher = rememberLauncherForActivityResult(
+        // Image picker launcher for private messages
+        val imagePickerPrivate = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.GetContent()
         ) { uri: Uri? ->
             uri?.let { sendImage(it) }
+        }
+
+        // Image picker launcher for public broadcast
+        val imagePickerPublic = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.GetContent()
+        ) { uri: Uri? ->
+            uri?.let { sendImagePublic(it) }
         }
 
         Column(
@@ -674,6 +754,57 @@ class MainActivity : ComponentActivity() {
 
             // Input Section
             Column {
+                // Image Buttons Row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    // Private Image Button
+                    Button(
+                        onClick = {
+                            imagePickerPrivate.launch("image/*")
+                        },
+                        enabled = meshStarted && selectedPeer != null,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF4CAF50)
+                        )
+                    ) {
+                        Text("📷 Private Image", fontSize = 12.sp)
+                    }
+
+                    // Public Broadcast Image Button
+                    Button(
+                        onClick = {
+                            imagePickerPublic.launch("image/*")
+                        },
+                        enabled = meshStarted,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF2196F3)
+                        )
+                    ) {
+                        Text("📸 Broadcast Image", fontSize = 12.sp)
+                    }
+                }
+
+                // Helper text when buttons are disabled
+                if (!meshStarted || selectedPeer == null) {
+                    Text(
+                        text = when {
+                            !meshStarted -> "⚠️ Start mesh to enable image sharing"
+                            selectedPeer == null -> "⚠️ Select a peer for private images"
+                            else -> ""
+                        },
+                        fontSize = 11.sp,
+                        color = Color.Gray,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Text Input
                 TextField(
                     value = messageInput,
                     onValueChange = { messageInput = it },
@@ -683,6 +814,7 @@ class MainActivity : ComponentActivity() {
 
                 Spacer(modifier = Modifier.height(8.dp))
 
+                // Message Send Buttons
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -695,7 +827,7 @@ class MainActivity : ComponentActivity() {
                         enabled = meshStarted && messageInput.isNotBlank(),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Send Public")
+                        Text("📢 Public")
                     }
 
                     Button(
@@ -706,17 +838,7 @@ class MainActivity : ComponentActivity() {
                         enabled = meshStarted && selectedPeer != null && messageInput.isNotBlank(),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Send Private")
-                    }
-
-                    Button(
-                        onClick = {
-                            imagePickerLauncher.launch("image/*")
-                        },
-                        enabled = meshStarted && selectedPeer != null,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Send Image")
+                        Text("🔒 Private")
                     }
                 }
             }

@@ -28,13 +28,38 @@ class MeshService(private val context: Context) {
     private val permissionManager = BluetoothPermissionManager(context)
     private val favoritePeers = mutableSetOf<String>()
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    
+
     private var listener: MeshServiceListener? = null
     private var nickname: String? = null
+
+    // File transfer assembler: (transferID) -> FileTransfer
+    private data class FileTransfer(
+        val senderID: String,
+        val senderNickname: String,
+        val fileName: String,
+        val fileSize: Long,
+        val mimeType: String,
+        val isPrivate: Boolean,
+        val chunks: MutableList<ByteArray> = mutableListOf(),
+        var receivedBytes: Int = 0
+    )
+    private val activeTransfers = mutableMapOf<String, FileTransfer>()
     
     init {
         internalService.delegate = object : BluetoothMeshDelegate {
             override fun didReceiveMessage(message: BitchatMessage) {
+                // Handle file/image/audio chunks - assemble and deliver when complete
+                if (message.type == com.example.messcomm.internal.model.BitchatMessageType.File ||
+                    message.type == com.example.messcomm.internal.model.BitchatMessageType.Image ||
+                    message.type == com.example.messcomm.internal.model.BitchatMessageType.Audio) {
+
+                    serviceScope.launch(Dispatchers.IO) {
+                        handleFileChunk(message)
+                    }
+                    return
+                }
+
+                // Handle regular text messages
                 serviceScope.launch {
                     listener?.onMessageReceived(
                         ReceivedMessage(
@@ -50,7 +75,33 @@ class MeshService(private val context: Context) {
             }
             
             override fun didUpdatePeerList(peers: List<String>) {
-                // Peer list updates handled via getActivePeers() polling
+                // Notify listener about peer discoveries and disconnections
+                serviceScope.launch {
+                    try {
+                        val currentPeerInfos = peers.mapNotNull { peerID ->
+                            internalService.getPeerInfo(peerID)
+                        }
+
+                        currentPeerInfos.forEach { internalPeer ->
+                            val peerInfo = PeerInfo(
+                                id = internalPeer.id,
+                                nickname = internalPeer.nickname,
+                                isConnected = internalPeer.isConnected,
+                                isDirectConnection = internalPeer.isDirectConnection,
+                                isVerified = internalPeer.isVerifiedNickname,
+                                lastSeen = internalPeer.lastSeen
+                            )
+
+                            if (internalPeer.isConnected) {
+                                listener?.onPeerDiscovered(peerInfo)
+                            } else {
+                                listener?.onPeerDisconnected(peerInfo.id)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error processing peer list update: ${e.message}", e)
+                    }
+                }
             }
             
             override fun didReceiveChannelLeave(channel: String, fromPeer: String) {
@@ -90,6 +141,84 @@ class MeshService(private val context: Context) {
         }
     }
     
+    private suspend fun handleFileChunk(message: BitchatMessage) {
+        try {
+            // Decode file packet from message content
+            val contentBytes = message.content.toByteArray(Charsets.ISO_8859_1)
+            val filePacket = BitchatFilePacket.decode(contentBytes) ?: run {
+                Log.e(TAG, "Failed to decode file packet")
+                return
+            }
+
+            val senderID = message.senderPeerID ?: message.sender
+            val transferID = "${senderID}_${filePacket.fileName}_${filePacket.fileSize}"
+
+            // Prepare completed file outside synchronized block
+            val completedFile: ReceivedFile? = synchronized(activeTransfers) {
+                var transfer = activeTransfers[transferID]
+
+                if (transfer == null) {
+                    // New transfer
+                    transfer = FileTransfer(
+                        senderID = senderID,
+                        senderNickname = message.sender,
+                        fileName = filePacket.fileName,
+                        fileSize = filePacket.fileSize,
+                        mimeType = filePacket.mimeType,
+                        isPrivate = message.isPrivate
+                    )
+                    activeTransfers[transferID] = transfer
+                    Log.d(TAG, "📦 New file transfer: ${filePacket.fileName} (${filePacket.fileSize} bytes)")
+                }
+
+                // Add chunk
+                transfer.chunks.add(filePacket.content)
+                transfer.receivedBytes += filePacket.content.size
+
+                Log.d(TAG, "📊 Progress: ${transfer.receivedBytes}/${transfer.fileSize} bytes (${transfer.chunks.size} chunks)")
+
+                // Check if complete
+                if (transfer.receivedBytes >= transfer.fileSize) {
+                    Log.i(TAG, "✅ File transfer complete: ${transfer.fileName}")
+
+                    // Assemble all chunks
+                    val completeData = ByteArray(transfer.receivedBytes)
+                    var offset = 0
+                    transfer.chunks.forEach { chunk ->
+                        chunk.copyInto(completeData, offset)
+                        offset += chunk.size
+                    }
+
+                    // Remove from active transfers
+                    activeTransfers.remove(transferID)
+
+                    // Return completed file
+                    ReceivedFile(
+                        transferID = transferID,
+                        senderID = transfer.senderID,
+                        senderNickname = transfer.senderNickname,
+                        fileName = transfer.fileName,
+                        mimeType = transfer.mimeType,
+                        data = completeData,
+                        timestamp = System.currentTimeMillis(),
+                        isPrivate = transfer.isPrivate
+                    )
+                } else {
+                    null
+                }
+            }
+
+            // Notify listener outside synchronized block
+            if (completedFile != null) {
+                withContext(Dispatchers.Main) {
+                    listener?.onFileReceived(completedFile)
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error handling file chunk: ${e.message}", e)
+        }
+    }
+
     fun setListener(listener: MeshServiceListener?) {
         this.listener = listener
     }
@@ -170,30 +299,30 @@ class MeshService(private val context: Context) {
     
     fun sendFile(peerID: String, file: MeshFile, onProgress: ((Int, Int) -> Unit)? = null): String {
         val transferID = UUID.randomUUID().toString()
-        
+
         if (file.size > MAX_FILE_SIZE) {
             throw IllegalArgumentException("File exceeds 50MB limit")
         }
-        
+
         serviceScope.launch(Dispatchers.IO) {
             try {
                 val fileData = File(file.path).readBytes()
                 val totalChunks = (fileData.size + CHUNK_SIZE - 1) / CHUNK_SIZE
-                
+
                 for (chunkIndex in 0 until totalChunks) {
                     val start = chunkIndex * CHUNK_SIZE
                     val end = minOf(start + CHUNK_SIZE, fileData.size)
                     val chunkData = fileData.copyOfRange(start, end)
-                    
+
                     val filePacket = BitchatFilePacket(
                         fileName = file.name,
                         fileSize = file.size,
                         mimeType = file.mimeType,
                         content = chunkData
                     )
-                    
+
                     internalService.sendFilePrivate(peerID, filePacket)
-                    
+
                     withContext(Dispatchers.Main) {
                         onProgress?.invoke(chunkIndex + 1, totalChunks)
                     }
@@ -205,7 +334,48 @@ class MeshService(private val context: Context) {
                 }
             }
         }
-        
+
+        return transferID
+    }
+
+    fun sendFilePublic(file: MeshFile, onProgress: ((Int, Int) -> Unit)? = null): String {
+        val transferID = UUID.randomUUID().toString()
+
+        if (file.size > MAX_FILE_SIZE) {
+            throw IllegalArgumentException("File exceeds 50MB limit")
+        }
+
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                val fileData = File(file.path).readBytes()
+                val totalChunks = (fileData.size + CHUNK_SIZE - 1) / CHUNK_SIZE
+
+                for (chunkIndex in 0 until totalChunks) {
+                    val start = chunkIndex * CHUNK_SIZE
+                    val end = minOf(start + CHUNK_SIZE, fileData.size)
+                    val chunkData = fileData.copyOfRange(start, end)
+
+                    val filePacket = BitchatFilePacket(
+                        fileName = file.name,
+                        fileSize = file.size,
+                        mimeType = file.mimeType,
+                        content = chunkData
+                    )
+
+                    internalService.sendFileBroadcast(filePacket)
+
+                    withContext(Dispatchers.Main) {
+                        onProgress?.invoke(chunkIndex + 1, totalChunks)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to send public file: ${e.message}", e)
+                withContext(Dispatchers.Main) {
+                    listener?.onError("Failed to send public file: ${e.message}", isFatal = false)
+                }
+            }
+        }
+
         return transferID
     }
     

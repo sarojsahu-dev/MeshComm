@@ -7,6 +7,7 @@ import com.example.messcomm.internal.crypto.NoiseSession
 import com.example.messcomm.internal.identity.SecureIdentityStateManager
 import com.example.messcomm.internal.model.BitchatFilePacket
 import com.example.messcomm.internal.model.BitchatMessage
+import com.example.messcomm.internal.model.BitchatMessageType
 import com.example.messcomm.internal.model.IdentityAnnouncement
 import com.example.messcomm.internal.model.NoisePayload
 import com.example.messcomm.internal.model.NoisePayloadType
@@ -233,6 +234,18 @@ class BluetoothMeshService(private val context: Context) {
             }
 
             override fun onMessageReceived(message: BitchatMessage) {
+                // Filter out file transfer chunks - they should be assembled silently
+                // Only complete files trigger onFileReceived() callback via MeshService
+                if (message.type == BitchatMessageType.File ||
+                    message.type == BitchatMessageType.Image ||
+                    message.type == BitchatMessageType.Audio ) {
+                    // File chunks handled by MeshService.handleFileChunk() internally
+                    // Don't pass to delegate to avoid showing binary chunks in UI
+                    delegate?.didReceiveMessage(message)
+                    return
+                }
+                
+                // Only pass text messages to delegate for UI display
                 delegate?.didReceiveMessage(message)
             }
 

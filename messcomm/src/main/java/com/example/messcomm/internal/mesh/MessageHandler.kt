@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.example.messcomm.internal.model.BitchatFilePacket
 import com.example.messcomm.internal.model.BitchatMessage
+import com.example.messcomm.internal.model.BitchatMessageType
 import com.example.messcomm.internal.model.IdentityAnnouncement
 import com.example.messcomm.internal.model.NoisePayload
 import com.example.messcomm.internal.model.NoisePayloadType
@@ -70,10 +71,23 @@ class MessageHandler(private val myPeerID: String, private val appContext: Conte
                     val file = BitchatFilePacket.decode(noisePayload.data) ?: return
                     val uniqueMsgId = UUID.randomUUID().toString().uppercase()
                     
+                    // Encode complete file packet for reassembly in MeshService
+                    val encodedContent = file.encode()?.let { 
+                        String(it, Charsets.ISO_8859_1) 
+                    } ?: file.fileName
+                    
+                    // Determine message type from MIME type
+                    val messageType = when {
+                        file.mimeType.startsWith("image/") -> BitchatMessageType.Image
+                        file.mimeType.startsWith("audio/") -> BitchatMessageType.Audio
+                        else -> BitchatMessageType.File
+                    }
+                    
                     val message = BitchatMessage(
                         id = uniqueMsgId,
                         sender = delegate?.getPeerNickname(peerID) ?: "Unknown",
-                        content = file.fileName,
+                        content = encodedContent,
+                        type = messageType,
                         timestamp = Date(packet.timestamp.toLong()),
                         isRelay = false,
                         isPrivate = true,
@@ -218,10 +232,23 @@ class MessageHandler(private val myPeerID: String, private val appContext: Conte
         try {
             val file = BitchatFilePacket.decode(packet.payload)
             if (file != null) {
+                // Encode complete file packet for reassembly
+                val encodedContent = file.encode()?.let { 
+                    String(it, Charsets.ISO_8859_1) 
+                } ?: file.fileName
+                
+                // Determine message type from MIME type
+                val messageType = when {
+                    file.mimeType.startsWith("image/") -> BitchatMessageType.Image
+                    file.mimeType.startsWith("audio/") -> BitchatMessageType.Audio
+                    else -> BitchatMessageType.File
+                }
+                
                 val message = BitchatMessage(
                     id = UUID.randomUUID().toString().uppercase(),
                     sender = delegate?.getPeerNickname(peerID) ?: "unknown",
-                    content = file.fileName,
+                    content = encodedContent,
+                    type = messageType,
                     senderPeerID = peerID,
                     timestamp = Date(packet.timestamp.toLong())
                 )
@@ -249,10 +276,23 @@ class MessageHandler(private val myPeerID: String, private val appContext: Conte
 
             val file = BitchatFilePacket.decode(packet.payload)
             if (file != null) {
+                // Encode complete file packet for reassembly
+                val encodedContent = file.encode()?.let { 
+                    String(it, Charsets.ISO_8859_1) 
+                } ?: file.fileName
+                
+                // Determine message type from MIME type
+                val messageType = when {
+                    file.mimeType.startsWith("image/") -> BitchatMessageType.Image
+                    file.mimeType.startsWith("audio/") -> BitchatMessageType.Audio
+                    else -> BitchatMessageType.File
+                }
+                
                 val message = BitchatMessage(
                     id = UUID.randomUUID().toString().uppercase(),
                     sender = delegate?.getPeerNickname(peerID) ?: "unknown",
-                    content = file.fileName,
+                    content = encodedContent,
+                    type = messageType,
                     senderPeerID = peerID,
                     timestamp = Date(packet.timestamp.toLong()),
                     isPrivate = true,

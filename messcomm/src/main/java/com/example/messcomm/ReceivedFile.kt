@@ -10,7 +10,8 @@ data class ReceivedFile(
     val fileName: String,                // Original filename
     val mimeType: String,                // MIME type
     val data: ByteArray,                 // Complete file data
-    val timestamp: Long                  // Receive timestamp
+    val timestamp: Long,                 // Receive timestamp
+    val isPrivate: Boolean = true        // Whether file was sent privately
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -25,6 +26,7 @@ data class ReceivedFile(
         if (mimeType != other.mimeType) return false
         if (!data.contentEquals(other.data)) return false
         if (timestamp != other.timestamp) return false
+        if (isPrivate != other.isPrivate) return false
 
         return true
     }
@@ -37,6 +39,7 @@ data class ReceivedFile(
         result = 31 * result + mimeType.hashCode()
         result = 31 * result + data.contentHashCode()
         result = 31 * result + timestamp.hashCode()
+        result = 31 * result + isPrivate.hashCode()
         return result
     }
 }
